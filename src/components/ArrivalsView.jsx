@@ -447,6 +447,7 @@ export default function ArrivalsView({ onOpenNewArrival, onEditArrival, onSelect
                 filteredArrivals
                   .slice((currentPage - 1) * pageSize, currentPage * pageSize)
                   .map(a => {
+                    const isReturn = a.rateType === 'storage_return';
                     const gross = Number(a.billAmount) || Number(a.taxableAmount) || 0;
                     const tds = Number(a.tdsAmount) || 0;
                     const tcs = Number(a.tcsAmount) || 0;
@@ -470,6 +471,11 @@ export default function ArrivalsView({ onOpenNewArrival, onEditArrival, onSelect
                         >
                           {a.supplierName}
                         </span>
+                        {isReturn && (
+                          <div style={{ fontSize: '0.7rem', color: '#c2410c', fontWeight: 600, marginTop: '2px' }}>
+                            against {(a.returnAgainst || []).map(r => r.dispatchNo).filter(Boolean).join(', ') || 'store-out'}
+                          </div>
+                        )}
                       </td>
                       <td>{a.vehicleNo || '-'}</td>
                       <td>
@@ -508,33 +514,47 @@ export default function ArrivalsView({ onOpenNewArrival, onEditArrival, onSelect
                         </span>
                       </td>
                       <td className="num" style={{ fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
-                        {(Number(a.endProductWeight) || 0).toLocaleString()}
+                        <div>{(Number(a.endProductWeight) || 0).toLocaleString()}</div>
+                        {a.returnedEndProduct > 0 && (
+                          <div style={{ fontSize: '0.68rem', color: '#c2410c', fontWeight: 600, marginTop: '2px' }}>
+                            returned: {Number(a.returnedEndProduct).toLocaleString()} kg EP (via {(a.returnDispatchIds || []).join(', ')})
+                          </div>
+                        )}
                       </td>
                       <td className="num">
-                        {a.status === 'storage' ? (
+                        {isReturn ? (
+                          <span style={{ color: '#64748b', fontSize: '0.78rem' }}>₹0 (Return)</span>
+                        ) : a.status === 'storage' ? (
                           <span style={{ color: '#92400e', fontSize: '0.78rem' }}>Unfixed</span>
                         ) : (
                           `₹${a.rate}`
                         )}
                       </td>
                       <td>
-                        <span className={`badge ${
-                          a.status === 'billed' ? 'badge-green' :
-                          a.status === 'settled' ? 'badge-blue' :
-                          a.status === 'partial_settled' ? 'badge-amber' : 'badge-coffee'
-                        }`}>
-                          {a.status === 'storage' ? `📦 Storage (${a.remainingBags}b)` : a.status}
-                        </span>
+                        {isReturn ? (
+                          <span className="badge badge-warning" style={{ background: '#ffedd5', color: '#c2410c', border: '1px solid #fed7aa', fontWeight: 700 }}>
+                            ↩️ RETURN
+                          </span>
+                        ) : (
+                          <span className={`badge ${
+                            a.status === 'billed' ? 'badge-green' :
+                            a.status === 'settled' ? 'badge-blue' :
+                            a.status === 'partial_settled' ? 'badge-amber' :
+                            a.status === 'returned' ? 'badge-gray' : 'badge-coffee'
+                          }`}>
+                            {a.status === 'storage' ? `📦 Storage (${a.remainingBags}b)` : a.status}
+                          </span>
+                        )}
                       </td>
-                      <td className="num">{a.status === 'storage' ? '-' : `₹${gross.toLocaleString()}`}</td>
+                      <td className="num">{isReturn || a.status === 'storage' ? '-' : `₹${gross.toLocaleString()}`}</td>
                       <td className="num" style={{ color: tds > 0 ? '#dc2626' : '#94a3b8' }}>
-                        {a.status === 'storage' ? '-' : (tds > 0 ? `-₹${tds.toLocaleString()}` : '-')}
+                        {isReturn || a.status === 'storage' ? '-' : (tds > 0 ? `-₹${tds.toLocaleString()}` : '-')}
                       </td>
                       <td className="num" style={{ color: tcs > 0 ? '#dc2626' : '#94a3b8' }}>
-                        {a.status === 'storage' ? '-' : (tcs > 0 ? `-₹${tcs.toLocaleString()}` : '-')}
+                        {isReturn || a.status === 'storage' ? '-' : (tcs > 0 ? `-₹${tcs.toLocaleString()}` : '-')}
                       </td>
-                      <td className="num" style={{ fontWeight: 700, color: a.status === 'storage' ? '#64748b' : '#059669' }}>
-                        {a.status === 'storage' ? '-' : `₹${net.toLocaleString()}`}
+                      <td className="num" style={{ fontWeight: 700, color: isReturn || a.status === 'storage' ? '#64748b' : '#059669' }}>
+                        {isReturn ? '₹0 (Return)' : a.status === 'storage' ? '-' : `₹${net.toLocaleString()}`}
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: '0.3rem', alignItems: 'center' }}>

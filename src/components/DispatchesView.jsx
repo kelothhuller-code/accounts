@@ -675,6 +675,7 @@ export default function DispatchesView({
               ) : (
                 paginatedDispatches.map((d) => {
                   const isStoreOut = d.status === 'storage_out' || d.rateType === 'storage_out';
+                  const isReturn = d.rateType === 'storage_return';
                   const gstSum =
                     (Number(d.cgstAmount) || 0) + (Number(d.sgstAmount) || 0) + (Number(d.igstAmount) || 0);
                   const gross = Number(d.billAmount) || Number(d.taxableAmount) || 0;
@@ -701,6 +702,11 @@ export default function DispatchesView({
                         >
                           {d.supplierName || d.partyName}
                         </span>
+                        {isReturn && (
+                          <div style={{ fontSize: '0.7rem', color: '#c2410c', fontWeight: 600, marginTop: '2px' }}>
+                            against {(d.returnAgainst || []).map(r => r.arrivalNo).filter(Boolean).join(', ') || 'store-in'}
+                          </div>
+                        )}
                       </td>
 
                       <td>
@@ -744,10 +750,17 @@ export default function DispatchesView({
                         {d.bags || 0}
                       </td>
                       <td className="num" style={{ color: '#0f172a' }}>
-                        {(d.endProductWeight || d.weight || 0).toLocaleString()} kg
+                        <div>{(d.endProductWeight || d.weight || 0).toLocaleString()} kg</div>
+                        {d.returnedEndProduct > 0 && (
+                          <div style={{ fontSize: '0.68rem', color: '#c2410c', fontWeight: 600, marginTop: '2px' }}>
+                            returned: {Number(d.returnedEndProduct).toLocaleString()} kg EP (via {(d.returnArrivalIds || []).join(', ')})
+                          </div>
+                        )}
                       </td>
                       <td className="num">
-                        {isStoreOut ? (
+                        {isReturn ? (
+                          <span style={{ color: '#64748b', fontSize: '0.78rem' }}>₹0 (Return)</span>
+                        ) : isStoreOut ? (
                           <span style={{ color: '#0369a1', fontSize: '0.78rem' }}>Unbilled</span>
                         ) : (
                           `₹${d.rate || 0}`
@@ -781,7 +794,11 @@ export default function DispatchesView({
                         )}
                       </td>
                       <td>
-                        {d.billType === 'cash_bill' ? (
+                        {isReturn ? (
+                          <span className="badge badge-warning" style={{ background: '#ffedd5', color: '#c2410c', border: '1px solid #fed7aa', fontWeight: 700 }}>
+                            ↩️ RETURN
+                          </span>
+                        ) : d.billType === 'cash_bill' ? (
                           <span className="badge badge-secondary" style={{ background: '#f1f5f9', color: '#475569' }}>
                             💵 Cash Sale
                           </span>
@@ -796,10 +813,10 @@ export default function DispatchesView({
                         style={{
                           fontWeight: 700,
                           fontFamily: 'var(--font-mono)',
-                          color: isStoreOut ? '#64748b' : '#059669',
+                          color: isReturn ? '#64748b' : isStoreOut ? '#64748b' : '#059669',
                         }}
                       >
-                        {isStoreOut ? 'Store Out' : `₹${net.toLocaleString()}`}
+                        {isReturn ? '₹0 (Return)' : isStoreOut ? 'Store Out' : `₹${net.toLocaleString()}`}
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: '0.3rem', alignItems: 'center' }}>

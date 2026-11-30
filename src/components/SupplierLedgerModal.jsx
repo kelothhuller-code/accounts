@@ -953,7 +953,7 @@ export default function SupplierLedgerModal({ isOpen, onClose, supplierId, onOpe
 
     // Billed Purchases (Arrivals)
     (data.arrivals || []).forEach(arr => {
-      if (arr.status === 'billed' || arr.status === 'cash_bill') {
+      if ((arr.status === 'billed' || arr.status === 'cash_bill') && arr.rateType !== 'storage_return') {
         const gross = Number(arr.billAmount) || Number(arr.taxableAmount) || 0;
         const tcs = Number(arr.tcsAmount) || 0;
         const tds = Number(arr.tdsAmount) || 0;
@@ -1006,7 +1006,7 @@ export default function SupplierLedgerModal({ isOpen, onClose, supplierId, onOpe
       if (disp.remarks) noteParts.push(disp.remarks);
 
       const isSec = isSecItem(disp);
-      if (disp.status !== 'storage_out' && disp.rateType !== 'storage_out') {
+      if (disp.status !== 'storage_out' && disp.rateType !== 'storage_out' && disp.rateType !== 'storage_return') {
         events.push({
           date: safeDateStr(disp.date, '2026-01-01'),
           type: isSec ? 'Secondary Product Sale' : (disp.billType === 'cash_bill' ? 'Cash Sale' : 'Sales Invoice'),
@@ -1406,12 +1406,12 @@ export default function SupplierLedgerModal({ isOpen, onClose, supplierId, onOpe
       const ep = Number(d.endProductWeight || d.weight) || 0;
       if (isSec) {
         secDispEP += ep;
-        if (d.status === 'storage_out' || d.rateType === 'storage_out') {
+        if (d.status === 'storage_out' || d.rateType === 'storage_out' || d.status === 'partial_settled') {
           secStoreOutEP += (d.remainingEndProduct !== undefined ? Number(d.remainingEndProduct) : ep);
         }
       } else {
         mainDispEP += ep;
-        if (d.status === 'storage_out' || d.rateType === 'storage_out') {
+        if (d.status === 'storage_out' || d.rateType === 'storage_out' || d.status === 'partial_settled') {
           mainStoreOutEP += (d.remainingEndProduct !== undefined ? Number(d.remainingEndProduct) : ep);
         }
       }
@@ -1879,6 +1879,7 @@ export default function SupplierLedgerModal({ isOpen, onClose, supplierId, onOpe
                         data.arrivals
                           .slice((currentPage - 1) * pageSize, currentPage * pageSize)
                           .map(a => {
+                            const isStorageReturn = a.rateType === 'storage_return';
                             const isSec = isSecItem(a);
                             const gross = Number(a.billAmount) || Number(a.taxableAmount) || 0;
                             const tds = Number(a.tdsAmount) || 0;
@@ -1910,22 +1911,28 @@ export default function SupplierLedgerModal({ isOpen, onClose, supplierId, onOpe
                                 <td className="num">{a.outturn} {a.outturnType === 'percentage' ? '%' : 'kg/50k'}</td>
                                 <td className="num" style={{ fontWeight: 600 }}>{typeof a.endProductWeight === 'number' ? a.endProductWeight.toLocaleString() : a.endProductWeight}</td>
                                 <td>
-                                  <span className={`badge ${a.status === 'billed' ? 'badge-green' :
-                                      a.status === 'settled' ? 'badge-blue' :
-                                        a.status === 'partial_settled' ? 'badge-amber' : 'badge-coffee'
-                                    }`}>
-                                    {a.status === 'storage' ? `📦 Storage (${a.remainingBags} bags)` : a.status}
-                                  </span>
+                                  {isStorageReturn ? (
+                                    <span className="badge badge-warning" style={{ background: '#ffedd5', color: '#c2410c', border: '1px solid #fed7aa', fontWeight: 700 }}>
+                                      ↩️ RETURN
+                                    </span>
+                                  ) : (
+                                    <span className={`badge ${a.status === 'billed' ? 'badge-green' :
+                                        a.status === 'settled' ? 'badge-blue' :
+                                          a.status === 'partial_settled' ? 'badge-amber' : 'badge-coffee'
+                                      }`}>
+                                      {a.status === 'storage' ? `📦 Storage (${a.remainingBags} bags)` : a.status}
+                                    </span>
+                                  )}
                                 </td>
-                                <td className="num">{a.status === 'storage' ? 'Unfixed' : `₹${gross.toLocaleString()}`}</td>
+                                <td className="num">{isStorageReturn || a.status === 'storage' ? (isStorageReturn ? '-' : 'Unfixed') : `₹${gross.toLocaleString()}`}</td>
                                 <td className="num" style={{ color: tds > 0 ? '#dc2626' : '#94a3b8' }}>
-                                  {tds > 0 ? `-₹${tds.toLocaleString()}` : '-'}
+                                  {isStorageReturn || a.status === 'storage' ? '-' : (tds > 0 ? `-₹${tds.toLocaleString()}` : '-')}
                                 </td>
                                 <td className="num" style={{ color: tcs > 0 ? '#dc2626' : '#94a3b8' }}>
-                                  {tcs > 0 ? `-₹${tcs.toLocaleString()}` : '-'}
+                                  {isStorageReturn || a.status === 'storage' ? '-' : (tcs > 0 ? `-₹${tcs.toLocaleString()}` : '-')}
                                 </td>
-                                <td className="num" style={{ fontWeight: 600, color: a.status === 'storage' ? '#64748b' : '#059669' }}>
-                                  {a.status === 'storage' ? 'Unfixed' : `₹${net.toLocaleString()}`}
+                                <td className="num" style={{ fontWeight: 600, color: isStorageReturn ? '#64748b' : a.status === 'storage' ? '#64748b' : '#059669' }}>
+                                  {isStorageReturn ? '₹0 (Return)' : a.status === 'storage' ? 'Unfixed' : `₹${net.toLocaleString()}`}
                                 </td>
                                 <td>
                                   <div style={{ display: 'flex', gap: '0.3rem' }}>
@@ -1991,6 +1998,7 @@ export default function SupplierLedgerModal({ isOpen, onClose, supplierId, onOpe
                           .slice((currentPage - 1) * pageSize, currentPage * pageSize)
                           .map(d => {
                             const isStorageOut = d.status === 'storage_out' || d.rateType === 'storage_out';
+                            const isStorageReturn = d.rateType === 'storage_return';
                             const isSec = isSecItem(d);
                             const gross = Number(d.billAmount) || Number(d.taxableAmount) || 0;
                             const tcs = Number(d.tcsAmount) || 0;
@@ -2023,22 +2031,28 @@ export default function SupplierLedgerModal({ isOpen, onClose, supplierId, onOpe
                                   {typeof d.endProductWeight === 'number' ? d.endProductWeight.toLocaleString() : (d.endProductWeight || d.weight || '-')}
                                 </td>
                                 <td>
-                                  <span className={`badge ${isStorageOut ? 'badge-purple' :
-                                      isSec ? 'badge-amber' :
-                                        d.billType === 'cash_bill' ? 'badge-blue' : 'badge-green'
-                                    }`}>
-                                    {isStorageOut ? '📦 Storage Out' : isSec ? '📦 Secondary Sale' : (d.billType === 'cash_bill' ? '💵 Cash Sale' : '🧾 Sales Invoice')}
-                                  </span>
+                                  {isStorageReturn ? (
+                                    <span className="badge badge-warning" style={{ background: '#ffedd5', color: '#c2410c', border: '1px solid #fed7aa', fontWeight: 700 }}>
+                                      ↩️ RETURN
+                                    </span>
+                                  ) : (
+                                    <span className={`badge ${isStorageOut ? 'badge-purple' :
+                                        isSec ? 'badge-amber' :
+                                          d.billType === 'cash_bill' ? 'badge-blue' : 'badge-green'
+                                      }`}>
+                                      {isStorageOut ? '📦 Storage Out' : isSec ? '📦 Secondary Sale' : (d.billType === 'cash_bill' ? '💵 Cash Sale' : '🧾 Sales Invoice')}
+                                    </span>
+                                  )}
                                 </td>
-                                <td className="num">{isStorageOut ? 'Unbilled' : `₹${gross.toLocaleString()}`}</td>
+                                <td className="num">{isStorageReturn ? '-' : isStorageOut ? 'Unbilled' : `₹${gross.toLocaleString()}`}</td>
                                 <td className="num" style={{ color: tcs > 0 ? '#dc2626' : '#94a3b8' }}>
-                                  {tcs > 0 ? `-₹${tcs.toLocaleString()}` : '-'}
+                                  {isStorageReturn ? '-' : tcs > 0 ? `-₹${tcs.toLocaleString()}` : '-'}
                                 </td>
                                 <td className="num" style={{ color: tds > 0 ? '#dc2626' : '#94a3b8' }}>
-                                  {tds > 0 ? `-₹${tds.toLocaleString()}` : '-'}
+                                  {isStorageReturn ? '-' : tds > 0 ? `-₹${tds.toLocaleString()}` : '-'}
                                 </td>
-                                <td className="num" style={{ fontWeight: 600, color: isStorageOut ? '#64748b' : '#059669' }}>
-                                  {isStorageOut ? 'Unbilled' : `₹${net.toLocaleString()}`}
+                                <td className="num" style={{ fontWeight: 600, color: (isStorageReturn || isStorageOut) ? '#64748b' : '#059669' }}>
+                                  {isStorageReturn ? '₹0 (Return)' : isStorageOut ? 'Unbilled' : `₹${net.toLocaleString()}`}
                                 </td>
                                 <td>
                                   <div style={{ display: 'flex', gap: '0.3rem' }}>

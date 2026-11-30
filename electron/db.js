@@ -137,6 +137,17 @@ function loadLocalDb() {
   }
 }
 
+// Remaining storage qty for a lot after an edit.
+// Billed/cash lots never carry storage remaining.
+function computeRemaining({ status, bags, endProductWeight, settledBags, settledEndProduct }) {
+  const isStorage = status === 'storage' || status === 'partial_settled' || status === 'storage_out';
+  if (!isStorage) return { remainingBags: 0, remainingEndProduct: 0 };
+  return {
+    remainingBags: Math.round(Math.max(0, (Number(bags) || 0) - (Number(settledBags) || 0)) * 100) / 100,
+    remainingEndProduct: Math.round(Math.max(0, (Number(endProductWeight) || 0) - (Number(settledEndProduct) || 0)) * 100) / 100
+  };
+}
+
 // Helper: normalize keys for product identification
 function normalizeKey(str) {
   if (!str) return '';
@@ -200,6 +211,7 @@ function getCanonicalName(rawName) {
 // Calculate effective net bill for an arrival (purchase bill) factoring in TDS and TCS deduction
 function getEffectiveArrivalNetAmount(arr) {
   if (!arr) return 0;
+  if (arr.rateType === 'storage_return') return 0;
   const taxable = Number(arr.taxableAmount) || (Number(arr.weight) * Number(arr.rate)) || 0;
   const cgst = Number(arr.cgstAmount) || 0;
   const sgst = Number(arr.sgstAmount) || 0;
@@ -223,6 +235,7 @@ function getEffectiveArrivalNetAmount(arr) {
 // Calculate effective net invoice for a dispatch (sale invoice) factoring in TCS and TDS deduction
 function getEffectiveDispatchNetAmount(disp) {
   if (!disp) return 0;
+  if (disp.rateType === 'storage_return') return 0;
   const taxable = Number(disp.taxableAmount) || (Number(disp.weight) * Number(disp.rate)) || 0;
   const cgst = Number(disp.cgstAmount) || 0;
   const sgst = Number(disp.sgstAmount) || 0;
@@ -751,6 +764,11 @@ const ArrivalSchema = new mongoose.Schema({
   remainingEndProduct: Number,
   settlementIds: [String],
   commitmentId: String,
+  returnAgainst: Array,
+  returnedEndProduct: Number,
+  returnedBags: Number,
+  returnDispatchIds: [String],
+  returnArrivalIds: [String],
   remarks: String,
   createdAt: { type: Date, default: Date.now }
 }, { strict: false });
@@ -787,6 +805,11 @@ const DispatchSchema = new mongoose.Schema({
   netAmount: Number,
   status: String, // 'billed', 'cash_bill', 'storage_out'
   commitmentId: String,
+  returnAgainst: Array,
+  returnedEndProduct: Number,
+  returnedBags: Number,
+  returnDispatchIds: [String],
+  returnArrivalIds: [String],
   remarks: String,
   createdAt: { type: Date, default: Date.now }
 }, { strict: false });
@@ -1047,6 +1070,115 @@ try {
   MongoOpeningStockEntry = mongoose.model('OpeningStockEntry', OpeningStockEntrySchema);
   MongoProcessingProfile = mongoose.model('ProcessingProfile', ProcessingProfileSchema);
 } catch (e) { }
+
+// Storage Return helper: maps a return dispatch against store-in arrivals or a return arrival against store-out dispatches.
+// sign = +1: apply return (deduct lot remaining, increase returned quantities, link ids, update lot status)
+// sign = -1: restore / rollback return (restore lot remaining, reduce returned quantities, unlink ids, revert lot status)
+function applyStorageReturn(record, kind, sign = 1) {
+  if (!record || record.rateType !== 'storage_return') return;
+  const returnAgainst = Array.isArray(record.returnAgainst) ? record.returnAgainst : [];
+  if (returnAgainst.length === 0) return;
+
+  // Step 1: Pre-validate all returnAgainst items before mutating any lot state
+  for (const item of returnAgainst) {
+    const targetId = kind === 'dispatch' ? item.arrivalId : item.dispatchId;
+    const targetLot = kind === 'dispatch'
+      ? (dbState.arrivals || []).find(a => a.id === targetId)
+      : (dbState.dispatches || []).find(d => d.id === targetId);
+
+    if (!targetLot) {
+      throw new Error(`Target lot ${targetId} for storage return not found.`);
+    }
+
+    const recSupId = record.supplierId || record.partyId;
+    const lotSupId = targetLot.supplierId || targetLot.partyId;
+    if (recSupId && lotSupId && recSupId !== lotSupId) {
+      throw new Error(`Party mismatch on storage return: lot party ${lotSupId} vs return party ${recSupId}.`);
+    }
+
+    if (normalizeKey(targetLot.product) !== normalizeKey(record.product)) {
+      throw new Error(`Product grade mismatch on storage return: lot product "${targetLot.product}" vs return product "${record.product}".`);
+    }
+
+    const ep = Number(item.endProductWeight) || 0;
+    if (sign > 0) {
+      const availableRem = Number(targetLot.remainingEndProduct) || 0;
+      if (ep > availableRem + 0.01) {
+        throw new Error(`Return quantity (${ep} kg EP) exceeds available lot remaining (${availableRem} kg EP).`);
+      }
+    }
+  }
+
+  // Step 2: Apply or restore modifications
+  for (const item of returnAgainst) {
+    const targetId = kind === 'dispatch' ? item.arrivalId : item.dispatchId;
+    const targetLot = kind === 'dispatch'
+      ? (dbState.arrivals || []).find(a => a.id === targetId)
+      : (dbState.dispatches || []).find(d => d.id === targetId);
+
+    const ep = Number(item.endProductWeight) || 0;
+    const bags = item.bags !== undefined ? Number(item.bags) : (ep > 0 ? Math.round((ep / 50) * 100) / 100 : 0);
+
+    if (sign > 0) {
+      targetLot.remainingEndProduct = Math.round(Math.max(0, (Number(targetLot.remainingEndProduct) || 0) - ep) * 100) / 100;
+      targetLot.remainingBags = Math.round(Math.max(0, (Number(targetLot.remainingBags) || 0) - bags) * 100) / 100;
+      targetLot.returnedEndProduct = Math.round(((Number(targetLot.returnedEndProduct) || 0) + ep) * 100) / 100;
+      targetLot.returnedBags = Math.round(((Number(targetLot.returnedBags) || 0) + bags) * 100) / 100;
+
+      if (kind === 'dispatch') {
+        targetLot.returnDispatchIds = Array.from(new Set([...(targetLot.returnDispatchIds || []), record.id]));
+        if (targetLot.remainingEndProduct <= 0.001) {
+          targetLot.status = (Number(targetLot.settledEndProduct) || 0) > 0 ? 'settled' : 'returned';
+        } else {
+          targetLot.status = (Number(targetLot.settledEndProduct) || 0) > 0 ? 'partial_settled' : 'storage';
+        }
+      } else {
+        // kind === 'arrival'
+        targetLot.returnArrivalIds = Array.from(new Set([...(targetLot.returnArrivalIds || []), record.id]));
+        if (targetLot.remainingEndProduct <= 0.001) {
+          targetLot.status = (Number(targetLot.settledEndProduct) || 0) > 0 ? 'settled' : 'returned';
+          targetLot.rateType = 'storage_out_returned';
+        } else {
+          targetLot.status = (Number(targetLot.settledEndProduct) || 0) > 0 ? 'partial_settled' : 'storage_out';
+        }
+      }
+    } else {
+      // sign < 0: restore / rollback
+      targetLot.remainingEndProduct = Math.round(((Number(targetLot.remainingEndProduct) || 0) + ep) * 100) / 100;
+      targetLot.remainingBags = Math.round(((Number(targetLot.remainingBags) || 0) + bags) * 100) / 100;
+      targetLot.returnedEndProduct = Math.round(Math.max(0, (Number(targetLot.returnedEndProduct) || 0) - ep) * 100) / 100;
+      targetLot.returnedBags = Math.round(Math.max(0, (Number(targetLot.returnedBags) || 0) - bags) * 100) / 100;
+
+      if (kind === 'dispatch') {
+        targetLot.returnDispatchIds = (targetLot.returnDispatchIds || []).filter(rid => rid !== record.id);
+        if (targetLot.remainingEndProduct <= 0.001) {
+          targetLot.status = (Number(targetLot.settledEndProduct) || 0) > 0 ? 'settled' : 'returned';
+        } else {
+          targetLot.status = (Number(targetLot.settledEndProduct) || 0) > 0 ? 'partial_settled' : 'storage';
+        }
+      } else {
+        // kind === 'arrival'
+        targetLot.returnArrivalIds = (targetLot.returnArrivalIds || []).filter(rid => rid !== record.id);
+        if (targetLot.remainingEndProduct <= 0.001) {
+          targetLot.status = (Number(targetLot.settledEndProduct) || 0) > 0 ? 'settled' : 'returned';
+          targetLot.rateType = 'storage_out_returned';
+        } else {
+          targetLot.status = (Number(targetLot.settledEndProduct) || 0) > 0 ? 'partial_settled' : 'storage_out';
+          targetLot.rateType = 'storage_out';
+        }
+      }
+    }
+
+    targetLot.updatedAt = Date.now();
+    if (cloudSyncEnabled()) {
+      if (kind === 'dispatch' && MongoArrival) {
+        MongoArrival.findOneAndUpdate({ id: targetLot.id }, targetLot, { upsert: true }).catch(e => console.error(e));
+      } else if (kind === 'arrival' && MongoDispatch) {
+        MongoDispatch.findOneAndUpdate({ id: targetLot.id }, targetLot, { upsert: true }).catch(e => console.error(e));
+      }
+    }
+  }
+}
 
 function mergeCollections(localList = [], remoteList = []) {
   const map = new Map();
@@ -1594,6 +1726,9 @@ function calculateSupplierLedger(supplierId, pregrouped = null, maxDate = null) 
 
   // 1. Process Arrivals (Purchases / Store In)
   arrivals.forEach(arr => {
+    if (arr.rateType === 'storage_return') {
+      return;
+    }
     totalRawWeight += (Number(arr.weight) || 0);
     totalBags += (Number(arr.bags) || 0);
     totalEndProduct += (Number(arr.endProductWeight) || 0);
@@ -1622,6 +1757,10 @@ function calculateSupplierLedger(supplierId, pregrouped = null, maxDate = null) 
 
   // 2. Process Dispatches (Sales / Store Out / Secondary Byproducts)
   dispatches.forEach(disp => {
+    if (disp.rateType === 'storage_return') {
+      // qty-only line, no bill
+      return;
+    }
     const isSecondary = disp.isSecondary !== undefined ? (disp.isSecondary === true) : (disp.isMain === true ? false : isSecondaryProduct(disp.product));
     const weight = Number(disp.weight) || 0;
     const bags = Number(disp.bags) || 0;
@@ -2555,8 +2694,11 @@ const dbController = {
   addArrival(data, shouldSave = true) {
     ensureDatabaseReady();
     const id = 'arr_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-    const count = dbState.arrivals.length + 1;
-    const arrivalNo = 'ARR-' + String(count).padStart(4, '0');
+    const maxNum = (dbState.arrivals || []).reduce((max, a) => {
+      const m = String(a.arrivalNo || '').match(/^ARR-(\d+)$/i);
+      return m ? Math.max(max, parseInt(m[1], 10)) : max;
+    }, 0);
+    const arrivalNo = 'ARR-' + String(maxNum + 1).padStart(4, '0');
 
     const weight = Number(data.weight) || 0;
     const bags = Number(data.bags) || (weight > 0 ? Math.round((weight / 50) * 100) / 100 : 0);
@@ -2590,7 +2732,7 @@ const dbController = {
     const originalEndProductWeight = data.originalEndProductWeight !== undefined ? Number(data.originalEndProductWeight) : (returns.length > 0 ? Math.round((endProductWeight + totalReturnedWeight) * 100) / 100 : endProductWeight);
 
     const rateType = data.rateType || 'fixed';
-    const billType = data.billType || 'gst_bill';
+    let billType = data.billType || 'gst_bill';
     let rate = Number(data.rate) || 0;
     let taxableAmount = 0;
     let cgstRate = billType === 'gst_bill' ? (data.cgstRate !== undefined ? Number(data.cgstRate) : 0) : 0;
@@ -2636,7 +2778,21 @@ const dbController = {
       }
     }
 
-    if (rateType === 'storage') {
+    const returnAgainst = Array.isArray(data.returnAgainst) ? data.returnAgainst : [];
+    if (rateType === 'storage_return') {
+      status = 'returned_against_storeout';
+      rate = 0;
+      taxableAmount = 0;
+      billAmount = 0;
+      cgstRate = 0; cgstAmount = 0;
+      sgstRate = 0; sgstAmount = 0;
+      igstRate = 0; igstAmount = 0;
+      tdsRate = 0; tdsAmount = 0;
+      tcsRate = 0; tcsAmount = 0;
+      netAmount = 0;
+      billType = 'none';
+      commitmentId = null;
+    } else if (rateType === 'storage') {
       status = 'storage';
       rate = 0;
       taxableAmount = 0;
@@ -2710,6 +2866,11 @@ const dbController = {
       remainingEndProduct: status === 'storage' ? endProductWeight : 0,
       settlementIds: [],
       commitmentId,
+      returnAgainst,
+      returnedEndProduct: 0,
+      returnedBags: 0,
+      returnDispatchIds: [],
+      returnArrivalIds: [],
       originalWeight,
       originalBags,
       originalEndProductWeight,
@@ -2722,6 +2883,10 @@ const dbController = {
       updatedAt: Date.now(),
       createdAt: new Date().toISOString()
     };
+
+    if (rateType === 'storage_return') {
+      applyStorageReturn(newArrival, 'arrival', 1);
+    }
 
     dbState.arrivals.push(newArrival);
     if (shouldSave) {
@@ -2742,8 +2907,18 @@ const dbController = {
       throw new Error(`Cannot modify arrival ${arr.arrivalNo} because it belongs to closed Financial Year (${arr.fy || 'Audited'}). Record is locked.`);
     }
 
+    if ((arr.returnDispatchIds || []).length > 0 && (data.weight !== undefined || data.endProductWeight !== undefined || data.outturn !== undefined)) {
+      throw new Error('Delete the linked return first.');
+    }
+
     if ((arr.status === 'settled' || (arr.settlementIds && arr.settlementIds.length > 0)) && (data.weight !== undefined && data.weight !== arr.weight)) {
       throw new Error('Cannot change weight on an arrival that has already been settled in storage.');
+    }
+
+    const isOldReturn = arr.rateType === 'storage_return';
+    const isNewReturn = data.rateType === 'storage_return' || (isOldReturn && data.rateType === undefined);
+    if (isOldReturn) {
+      applyStorageReturn(arr, 'arrival', -1);
     }
 
     const weight = data.weight !== undefined ? Number(data.weight) : arr.weight;
@@ -2776,15 +2951,15 @@ const dbController = {
     const originalBags = data.originalBags !== undefined ? Number(data.originalBags) : (arr.originalBags || (returns.length > 0 ? Math.round((bags + totalReturnedBags) * 100) / 100 : bags));
     const originalEndProductWeight = data.originalEndProductWeight !== undefined ? Number(data.originalEndProductWeight) : (arr.originalEndProductWeight || (returns.length > 0 ? Math.round((endProductWeight + totalReturnedWeight) * 100) / 100 : endProductWeight));
 
-    const rate = data.rate !== undefined ? Number(data.rate) : arr.rate;
-    const billType = data.billType || arr.billType || 'gst_bill';
+    const rate = isNewReturn ? 0 : (data.rate !== undefined ? Number(data.rate) : arr.rate);
+    const billType = isNewReturn ? 'none' : (data.billType || arr.billType || 'gst_bill');
 
-    let cgstRate = billType === 'gst_bill' ? (data.cgstRate !== undefined ? Number(data.cgstRate) : (arr.cgstRate || 0)) : 0;
-    let sgstRate = billType === 'gst_bill' ? (data.sgstRate !== undefined ? Number(data.sgstRate) : (arr.sgstRate || 0)) : 0;
-    let igstRate = billType === 'gst_bill' ? (data.igstRate !== undefined ? Number(data.igstRate) : (arr.igstRate || 0)) : 0;
+    let cgstRate = isNewReturn ? 0 : (billType === 'gst_bill' ? (data.cgstRate !== undefined ? Number(data.cgstRate) : (arr.cgstRate || 0)) : 0);
+    let sgstRate = isNewReturn ? 0 : (billType === 'gst_bill' ? (data.sgstRate !== undefined ? Number(data.sgstRate) : (arr.sgstRate || 0)) : 0);
+    let igstRate = isNewReturn ? 0 : (billType === 'gst_bill' ? (data.igstRate !== undefined ? Number(data.igstRate) : (arr.igstRate || 0)) : 0);
 
-    let tdsRate = data.tdsRate !== undefined && data.tdsRate !== '' ? Number(data.tdsRate) : (arr.tdsRate || 0);
-    let tcsRate = data.tcsRate !== undefined && data.tcsRate !== '' ? Number(data.tcsRate) : (arr.tcsRate !== undefined ? arr.tcsRate : 0.1);
+    let tdsRate = isNewReturn ? 0 : (data.tdsRate !== undefined && data.tdsRate !== '' ? Number(data.tdsRate) : (arr.tdsRate || 0));
+    let tcsRate = isNewReturn ? 0 : (data.tcsRate !== undefined && data.tcsRate !== '' ? Number(data.tcsRate) : (arr.tcsRate !== undefined ? arr.tcsRate : 0.1));
 
     let taxableAmount = 0;
     let cgstAmount = 0;
@@ -2797,11 +2972,20 @@ const dbController = {
     let taxTreatment = arr.taxTreatment || 'none';
     let submittedNetAmountIgnored = arr.submittedNetAmountIgnored || null;
 
-    const rateType = data.rateType || arr.rateType || (arr.status === 'storage' ? 'storage' : 'fixed');
-    const newStatus = data.status || (rateType === 'storage' ? 'storage' : (billType === 'cash_bill' || arr.billType === 'cash_bill' ? 'cash_bill' : 'billed'));
-    const newCommitmentId = rateType === 'commitment' ? (data.commitmentId !== undefined ? data.commitmentId : (arr.commitmentId || null)) : null;
+    const rateType = isNewReturn ? 'storage_return' : (data.rateType || arr.rateType || (arr.status === 'storage' ? 'storage' : 'fixed'));
+    let newStatus = isNewReturn
+      ? 'returned_against_storeout'
+      : (data.status || (rateType === 'storage' ? 'storage' : (billType === 'cash_bill' || arr.billType === 'cash_bill' ? 'cash_bill' : 'billed')));
+    if (!isNewReturn && !data.status && rateType === 'storage' && (arr.settledEndProduct || 0) > 0) {
+      const rem = endProductWeight - (arr.settledEndProduct || 0);
+      newStatus = rem <= 0.001 ? 'settled' : 'partial_settled';
+    }
+    if (!isNewReturn && (newStatus === 'billed' || newStatus === 'cash_bill') && (arr.settlementIds || []).length > 0) {
+      throw new Error('Lot has storage settlements; delete them before billing directly.');
+    }
+    const newCommitmentId = isNewReturn ? null : (rateType === 'commitment' ? (data.commitmentId !== undefined ? data.commitmentId : (arr.commitmentId || null)) : null);
 
-    if (newStatus !== 'storage') {
+    if (newStatus !== 'storage' && newStatus !== 'returned_against_storeout') {
       if (rateUnit === 'per_bag') {
         taxableAmount = Math.round((bags * rate) * 100) / 100;
       } else if (calculationBasis === 'direct' || rateUnit === 'per_kg_raw') {
@@ -2907,8 +3091,12 @@ const dbController = {
       tcsAmount,
       netAmount,
       submittedNetAmountIgnored,
-      remainingBags: newStatus === 'storage' ? Math.max(0, bags - (arr.settledBags || 0)) : (arr.remainingBags !== undefined ? arr.remainingBags : 0),
-      remainingEndProduct: newStatus === 'storage' ? Math.max(0, endProductWeight - (arr.settledEndProduct || 0)) : (arr.remainingEndProduct !== undefined ? arr.remainingEndProduct : 0),
+      ...computeRemaining({ status: newStatus, bags, endProductWeight, settledBags: arr.settledBags, settledEndProduct: arr.settledEndProduct }),
+      returnAgainst: isNewReturn ? (Array.isArray(data.returnAgainst) ? data.returnAgainst : (arr.returnAgainst || [])) : (arr.returnAgainst || []),
+      returnedEndProduct: arr.returnedEndProduct !== undefined ? arr.returnedEndProduct : 0,
+      returnedBags: arr.returnedBags !== undefined ? arr.returnedBags : 0,
+      returnDispatchIds: arr.returnDispatchIds || [],
+      returnArrivalIds: arr.returnArrivalIds || [],
       originalWeight,
       originalBags,
       originalEndProductWeight,
@@ -2918,6 +3106,15 @@ const dbController = {
       remarks: data.remarks !== undefined ? data.remarks : arr.remarks,
       updatedAt: Date.now()
     };
+
+    if (isNewReturn) {
+      try {
+        applyStorageReturn(dbState.arrivals[index], 'arrival', 1);
+      } catch (err) {
+        if (isOldReturn) applyStorageReturn(arr, 'arrival', 1);
+        throw err;
+      }
+    }
 
     saveLocalDb();
     if (cloudSyncEnabled() && MongoArrival) {
@@ -2933,6 +3130,14 @@ const dbController = {
 
     if (arr.isLocked) {
       throw new Error(`Cannot delete arrival ${arr.arrivalNo} because it belongs to closed Financial Year (${arr.fy || 'Audited'}). Record is locked.`);
+    }
+
+    if ((arr.returnDispatchIds || []).length > 0) {
+      throw new Error('Delete the linked return first.');
+    }
+
+    if (arr.rateType === 'storage_return') {
+      applyStorageReturn(arr, 'arrival', -1);
     }
 
     if (arr.status === 'settled' || (arr.settlementIds && arr.settlementIds.length > 0) || (arr.settledBags > 0)) {
@@ -2998,9 +3203,12 @@ const dbController = {
   addDispatch(data, shouldSave = true) {
     ensureDatabaseReady();
     const id = 'disp_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-    const count = dbState.dispatches.length + 1;
+    const maxNum = (dbState.dispatches || []).reduce((max, d) => {
+      const m = String(d.dispatchNo || '').match(/^DSP-(\d+)$/i);
+      return m ? Math.max(max, parseInt(m[1], 10)) : max;
+    }, 0);
     const dispatchType = data.dispatchType || 'dispatch';
-    const dispatchNo = `DSP-${String(count).padStart(4, '0')}`;
+    const dispatchNo = `DSP-${String(maxNum + 1).padStart(4, '0')}`;
 
     const weight = Number(data.weight) || 0;
     const bags = Number(data.bags) || (weight > 0 ? Math.round((weight / 50) * 100) / 100 : 0);
@@ -3020,7 +3228,7 @@ const dbController = {
     const originalEndProductWeight = data.originalEndProductWeight !== undefined ? Number(data.originalEndProductWeight) : (returns.length > 0 ? Math.round((endProductWeight + totalReturnedWeight) * 100) / 100 : endProductWeight);
 
     const rateType = data.rateType || 'fixed'; // 'fixed', 'commitment', 'storage_out'
-    const billType = data.billType || 'gst_bill'; // 'gst_bill' or 'cash_bill'
+    let billType = data.billType || 'gst_bill'; // 'gst_bill' or 'cash_bill'
     let rate = Number(data.rate) || 0;
 
     let cgstRate = billType === 'gst_bill' ? (data.cgstRate !== undefined ? Number(data.cgstRate) : (dispatchType === 'husk' ? 2.5 : 0)) : 0;
@@ -3069,7 +3277,21 @@ const dbController = {
     const billableWeight = Math.round((weight - cuttingKg) * 100) / 100;
     const taxableWeight = cuttingKg > 0 && data.applyCuttingToBill === true ? billableWeight : weight;
 
-    if (rateType === 'storage_out') {
+    const returnAgainst = Array.isArray(data.returnAgainst) ? data.returnAgainst : [];
+    if (rateType === 'storage_return') {
+      status = 'returned_against_storein';
+      rate = 0;
+      taxableAmount = 0;
+      billAmount = 0;
+      cgstRate = 0; cgstAmount = 0;
+      sgstRate = 0; sgstAmount = 0;
+      igstRate = 0; igstAmount = 0;
+      tdsRate = 0; tdsAmount = 0;
+      tcsRate = 0; tcsAmount = 0;
+      netAmount = 0;
+      billType = 'none';
+      commitmentId = null;
+    } else if (rateType === 'storage_out') {
       status = 'storage_out';
       rate = 0;
     } else {
@@ -3141,6 +3363,11 @@ const dbController = {
       remainingEndProduct: rateType === 'storage_out' ? endProductWeight : 0,
       settlementIds: [],
       commitmentId,
+      returnAgainst,
+      returnedEndProduct: 0,
+      returnedBags: 0,
+      returnDispatchIds: [],
+      returnArrivalIds: [],
       originalWeight,
       originalBags,
       originalEndProductWeight,
@@ -3153,6 +3380,10 @@ const dbController = {
       updatedAt: Date.now(),
       createdAt: new Date().toISOString()
     };
+
+    if (rateType === 'storage_return') {
+      applyStorageReturn(newDispatch, 'dispatch', 1);
+    }
 
     dbState.dispatches.push(newDispatch);
     if (shouldSave) {
@@ -3173,6 +3404,16 @@ const dbController = {
       throw new Error(`Cannot modify dispatch ${disp.dispatchNo} because it belongs to closed Financial Year (${disp.fy || 'Audited'}). Record is locked.`);
     }
 
+    if ((disp.returnArrivalIds || []).length > 0 && (data.weight !== undefined || data.endProductWeight !== undefined)) {
+      throw new Error('Delete the linked return first.');
+    }
+
+    const isOldReturn = disp.rateType === 'storage_return';
+    const isNewReturn = data.rateType === 'storage_return' || (isOldReturn && data.rateType === undefined);
+    if (isOldReturn) {
+      applyStorageReturn(disp, 'dispatch', -1);
+    }
+
     const weight = data.weight !== undefined ? Number(data.weight) : disp.weight;
     const bags = data.bags !== undefined ? Number(data.bags) : disp.bags;
     const outturn = data.outturn !== undefined ? Number(data.outturn) : disp.outturn;
@@ -3185,19 +3426,19 @@ const dbController = {
     const originalWeight = data.originalWeight !== undefined ? Number(data.originalWeight) : (disp.originalWeight || (returns.length > 0 ? Math.round((weight + totalReturnedWeight) * 100) / 100 : weight));
     const originalBags = data.originalBags !== undefined ? Number(data.originalBags) : (disp.originalBags || (returns.length > 0 ? Math.round((bags + totalReturnedBags) * 100) / 100 : bags));
     const originalEndProductWeight = data.originalEndProductWeight !== undefined ? Number(data.originalEndProductWeight) : (disp.originalEndProductWeight || (returns.length > 0 ? Math.round((endProductWeight + totalReturnedWeight) * 100) / 100 : endProductWeight));
-    const rate = data.rate !== undefined ? Number(data.rate) : disp.rate;
-    const billType = data.billType || disp.billType || 'gst_bill';
+    const rate = isNewReturn ? 0 : (data.rate !== undefined ? Number(data.rate) : disp.rate);
+    const billType = isNewReturn ? 'none' : (data.billType || disp.billType || 'gst_bill');
     const dispatchType = data.dispatchType || disp.dispatchType || 'coffee';
 
     const prodObj = dbState.products.find(p => p.name === (data.product || disp.product) || p.code === (data.product || disp.product));
     const calculationBasis = data.calculationBasis || disp.calculationBasis || (prodObj ? prodObj.calculationBasis : 'direct');
     const rateUnit = data.rateUnit || disp.rateUnit || (calculationBasis === 'end_product' ? 'per_kg_ep' : 'per_kg_raw');
 
-    let cgstRate = billType === 'gst_bill' ? (data.cgstRate !== undefined ? Number(data.cgstRate) : (disp.cgstRate || (dispatchType === 'husk' ? 2.5 : 0))) : 0;
-    let sgstRate = billType === 'gst_bill' ? (data.sgstRate !== undefined ? Number(data.sgstRate) : (disp.sgstRate || (dispatchType === 'husk' ? 2.5 : 0))) : 0;
-    let igstRate = billType === 'gst_bill' ? (data.igstRate !== undefined ? Number(data.igstRate) : (disp.igstRate || 0)) : 0;
-    let tdsRate = data.tdsRate !== undefined && data.tdsRate !== '' ? Number(data.tdsRate) : (disp.tdsRate || 0);
-    let tcsRate = data.tcsRate !== undefined && data.tcsRate !== '' ? Number(data.tcsRate) : (disp.tcsRate !== undefined ? disp.tcsRate : 0);
+    let cgstRate = isNewReturn ? 0 : (billType === 'gst_bill' ? (data.cgstRate !== undefined ? Number(data.cgstRate) : (disp.cgstRate || (dispatchType === 'husk' ? 2.5 : 0))) : 0);
+    let sgstRate = isNewReturn ? 0 : (billType === 'gst_bill' ? (data.sgstRate !== undefined ? Number(data.sgstRate) : (disp.sgstRate || (dispatchType === 'husk' ? 2.5 : 0))) : 0);
+    let igstRate = isNewReturn ? 0 : (billType === 'gst_bill' ? (data.igstRate !== undefined ? Number(data.igstRate) : (disp.igstRate || 0)) : 0);
+    let tdsRate = isNewReturn ? 0 : (data.tdsRate !== undefined && data.tdsRate !== '' ? Number(data.tdsRate) : (disp.tdsRate || 0));
+    let tcsRate = isNewReturn ? 0 : (data.tcsRate !== undefined && data.tcsRate !== '' ? Number(data.tcsRate) : (disp.tcsRate !== undefined ? disp.tcsRate : 0));
 
     let taxableAmount = 0;
     let cgstAmount = 0;
@@ -3217,11 +3458,20 @@ const dbController = {
     const applyCutting = cuttingKg > 0 && (data.applyCuttingToBill === true || disp.applyCuttingToBill === true);
     const taxableWeight = applyCutting ? billableWeight : weight;
 
-    const rateType = data.rateType || disp.rateType || (disp.status === 'storage_out' ? 'storage_out' : 'fixed');
-    const newStatus = data.status || (rateType === 'storage_out' ? 'storage_out' : (billType === 'cash_bill' || disp.billType === 'cash_bill' ? 'cash_bill' : 'billed'));
-    const newCommitmentId = rateType === 'commitment' ? (data.commitmentId !== undefined ? data.commitmentId : (disp.commitmentId || null)) : null;
+    const rateType = isNewReturn ? 'storage_return' : (data.rateType || disp.rateType || (disp.status === 'storage_out' ? 'storage_out' : 'fixed'));
+    let newStatus = isNewReturn
+      ? 'returned_against_storein'
+      : (data.status || (rateType === 'storage_out' ? 'storage_out' : (billType === 'cash_bill' || disp.billType === 'cash_bill' ? 'cash_bill' : 'billed')));
+    if (!isNewReturn && !data.status && rateType === 'storage_out' && (disp.settledEndProduct || 0) > 0) {
+      const rem = endProductWeight - (disp.settledEndProduct || 0);
+      newStatus = rem <= 0.001 ? 'settled' : 'partial_settled';
+    }
+    if (!isNewReturn && (newStatus === 'billed' || newStatus === 'cash_bill') && (disp.settlementIds || []).length > 0) {
+      throw new Error('Lot has storage settlements; delete them before billing directly.');
+    }
+    const newCommitmentId = isNewReturn ? null : (rateType === 'commitment' ? (data.commitmentId !== undefined ? data.commitmentId : (disp.commitmentId || null)) : null);
 
-    if (newStatus !== 'storage_out') {
+    if (newStatus !== 'storage_out' && newStatus !== 'returned_against_storein') {
       if (rateUnit === 'per_bag') {
         taxableAmount = Math.round((bags * rate) * 100) / 100;
       } else if (rateUnit === 'per_kg_ep' && calculationBasis === 'end_product') {
@@ -3333,8 +3583,12 @@ const dbController = {
       cuttingKg: cuttingKg || disp.cuttingKg,
       billableWeight: cuttingKg > 0 ? billableWeight : disp.billableWeight,
       applyCuttingToBill: applyCutting || undefined,
-      remainingBags: newStatus === 'storage_out' ? Math.max(0, bags - (disp.settledBags || 0)) : (disp.remainingBags !== undefined ? disp.remainingBags : 0),
-      remainingEndProduct: newStatus === 'storage_out' ? Math.max(0, endProductWeight - (disp.settledEndProduct || 0)) : (disp.remainingEndProduct !== undefined ? disp.remainingEndProduct : 0),
+      ...computeRemaining({ status: newStatus, bags, endProductWeight, settledBags: disp.settledBags, settledEndProduct: disp.settledEndProduct }),
+      returnAgainst: isNewReturn ? (Array.isArray(data.returnAgainst) ? data.returnAgainst : (disp.returnAgainst || [])) : (disp.returnAgainst || []),
+      returnedEndProduct: disp.returnedEndProduct !== undefined ? disp.returnedEndProduct : 0,
+      returnedBags: disp.returnedBags !== undefined ? disp.returnedBags : 0,
+      returnDispatchIds: disp.returnDispatchIds || [],
+      returnArrivalIds: disp.returnArrivalIds || [],
       originalWeight,
       originalBags,
       originalEndProductWeight,
@@ -3344,6 +3598,15 @@ const dbController = {
       remarks: data.remarks !== undefined ? data.remarks : disp.remarks,
       updatedAt: Date.now()
     };
+
+    if (isNewReturn) {
+      try {
+        applyStorageReturn(dbState.dispatches[index], 'dispatch', 1);
+      } catch (err) {
+        if (isOldReturn) applyStorageReturn(disp, 'dispatch', 1);
+        throw err;
+      }
+    }
 
     saveLocalDb();
     if (cloudSyncEnabled() && MongoDispatch) {
@@ -3359,6 +3622,14 @@ const dbController = {
 
     if (disp.isLocked) {
       throw new Error(`Cannot delete dispatch ${disp.dispatchNo} because it belongs to closed Financial Year (${disp.fy || 'Audited'}). Record is locked.`);
+    }
+
+    if ((disp.returnArrivalIds || []).length > 0) {
+      throw new Error('Delete the linked return first.');
+    }
+
+    if (disp.rateType === 'storage_return') {
+      applyStorageReturn(disp, 'dispatch', -1);
     }
 
     if (disp.commitmentId) {
@@ -4091,8 +4362,11 @@ const dbController = {
         const aIdx = dbState.arrivals.findIndex(a => a.id === arrId);
         if (aIdx !== -1) {
           const arr = dbState.arrivals[aIdx];
-          const newRemBags = Math.min(arr.bags, (arr.remainingBags || 0) + (arr.settledBags || 0));
-          const newRemEP = Math.min(arr.endProductWeight, (arr.remainingEndProduct || 0) + (arr.settledEndProduct || 0));
+          const maxBags = Math.max(0, (arr.bags || 0) - (arr.returnedBags || 0));
+          const maxEP = Math.max(0, (arr.endProductWeight || 0) - (arr.returnedEndProduct || 0));
+          const newRemBags = Math.min(maxBags, (arr.remainingBags || 0) + (arr.settledBags || 0));
+          const newRemEP = Math.min(maxEP, (arr.remainingEndProduct || 0) + (arr.settledEndProduct || 0));
+          const remStatus = newRemEP <= 0.001 ? ((arr.returnedEndProduct || 0) > 0 ? 'returned' : 'settled') : 'storage';
 
           dbState.arrivals[aIdx] = {
             ...arr,
@@ -4100,7 +4374,7 @@ const dbController = {
             remainingBags: Math.round(newRemBags * 100) / 100,
             settledEndProduct: 0,
             remainingEndProduct: Math.round(newRemEP * 100) / 100,
-            status: 'storage',
+            status: remStatus,
             settlementIds: (arr.settlementIds || []).filter(sid => sid !== id),
             updatedAt: Date.now()
           };
@@ -4117,8 +4391,11 @@ const dbController = {
         const dIdx = dbState.dispatches.findIndex(d => d.id === dispId);
         if (dIdx !== -1) {
           const disp = dbState.dispatches[dIdx];
-          const newRemBags = Math.min(disp.bags, (disp.remainingBags || 0) + (disp.settledBags || 0));
-          const newRemEP = Math.min(disp.endProductWeight, (disp.remainingEndProduct || 0) + (disp.settledEndProduct || 0));
+          const maxBags = Math.max(0, (disp.bags || 0) - (disp.returnedBags || 0));
+          const maxEP = Math.max(0, (disp.endProductWeight || 0) - (disp.returnedEndProduct || 0));
+          const newRemBags = Math.min(maxBags, (disp.remainingBags || 0) + (disp.settledBags || 0));
+          const newRemEP = Math.min(maxEP, (disp.remainingEndProduct || 0) + (disp.settledEndProduct || 0));
+          const remStatus = newRemEP <= 0.001 ? ((disp.returnedEndProduct || 0) > 0 ? 'returned' : 'settled') : 'storage_out';
 
           dbState.dispatches[dIdx] = {
             ...disp,
@@ -4126,7 +4403,7 @@ const dbController = {
             remainingBags: Math.round(newRemBags * 100) / 100,
             settledEndProduct: 0,
             remainingEndProduct: Math.round(newRemEP * 100) / 100,
-            status: 'storage_out',
+            status: remStatus,
             settlementIds: (disp.settlementIds || []).filter(sid => sid !== id),
             updatedAt: Date.now()
           };
@@ -5249,9 +5526,9 @@ const dbController = {
 
       let outBags = 0;
       let outEP = 0;
-      dispatches.filter(d => (d.supplierId === sup.id || d.partyId === sup.id) && (d.status === 'storage_out' || d.rateType === 'storage_out')).forEach(d => {
-        outBags += Number(d.bags) || 0;
-        outEP += Number(d.endProductWeight || d.weight) || 0;
+      dispatches.filter(d => (d.supplierId === sup.id || d.partyId === sup.id) && (d.status === 'storage_out' || d.status === 'partial_settled' || d.rateType === 'storage_out')).forEach(d => {
+        outBags += (d.remainingBags !== undefined ? Number(d.remainingBags) : Number(d.bags) || 0);
+        outEP += (d.remainingEndProduct !== undefined ? Number(d.remainingEndProduct) : Number(d.endProductWeight || d.weight) || 0);
       });
 
       const currentBags = openBags + inBags - outBags;
@@ -5367,7 +5644,7 @@ const dbController = {
       if (d.status === 'storage_out' || d.rateType === 'storage_out') {
         dailyStorageOutBags += (d.remainingBags !== undefined ? Number(d.remainingBags) : b);
         dailyStorageOutEP += (d.remainingEndProduct !== undefined ? Number(d.remainingEndProduct) : ep);
-      } else {
+      } else if (d.rateType !== 'storage_return') {
         dailyDispatchValue += getEffectiveDispatchNetAmount(d);
       }
     });

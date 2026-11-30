@@ -52,10 +52,15 @@ export default function ArrivalEntryModal({
   const [newReturnReason, setNewReturnReason] = useState('');
 
   // Pricing & Accounting State
-  const [rateType, setRateType] = useState('fixed'); // 'fixed', 'commitment', 'storage'
+  const [rateType, setRateType] = useState('fixed'); // 'fixed', 'commitment', 'storage', 'storage_return'
   const [commitmentId, setCommitmentId] = useState('');
   const [rateUnit, setRateUnit] = useState('per_kg_ep'); // 'per_kg_ep' or 'per_bag'
   const [rate, setRate] = useState('');
+
+  // Storage Return Mappings
+  const [storeOutLots, setStoreOutLots] = useState([]);
+  const [returnMappings, setReturnMappings] = useState({});
+  const [loadingLots, setLoadingLots] = useState(false);
   const [billType, setBillType] = useState('gst_bill'); // 'gst_bill' or 'cash_bill'
   const [cgstRate, setCgstRate] = useState(0);
   const [sgstRate, setSgstRate] = useState(0);
@@ -107,6 +112,18 @@ export default function ArrivalEntryModal({
     setShowAddReturn(false);
 
     setRateType(arr.rateType || 'fixed');
+    if (arr.rateType === 'storage_return') {
+      const initMappings = {};
+      (arr.returnAgainst || []).forEach(item => {
+        initMappings[item.dispatchId] = {
+          ep: item.endProductWeight !== undefined ? String(item.endProductWeight) : '',
+          bags: item.bags !== undefined ? String(item.bags) : ''
+        };
+      });
+      setReturnMappings(initMappings);
+    } else {
+      setReturnMappings({});
+    }
     setRateUnit(arr.rateUnit || 'per_kg_ep');
     setRate(String(arr.rate || ''));
     setBillType(arr.billType || 'gst_bill');
@@ -144,11 +161,36 @@ export default function ArrivalEntryModal({
 
   useEffect(() => {
     if (supplierId) {
-      loadSupplierCommitments(supplierId);
+      loadSupplierCommitments(supplierId, arrivalToEdit?.commitmentId);
     } else {
       setCommitments([]);
     }
-  }, [supplierId]);
+  }, [supplierId, arrivalToEdit]);
+
+  useEffect(() => {
+    if (isOpen && rateType === 'storage_return' && supplierId) {
+      setLoadingLots(true);
+      dbAction('dispatches:get', { supplierId }).then(disps => {
+        const activeProd = (isCustomProduct ? customProduct : product) || '';
+        const normProd = activeProd.trim().toLowerCase();
+        const available = (disps || []).filter(d => {
+          const dSup = d.supplierId || d.partyId;
+          const partyMatch = dSup === supplierId;
+          const prodMatch = (d.product || '').trim().toLowerCase() === normProd;
+          const isStoreOut = d.rateType === 'storage_out' || d.status === 'storage_out' || d.status === 'partial_settled';
+          const hasRem = (Number(d.remainingEndProduct) || 0) > 0;
+          const isLinked = isEditMode && arrivalToEdit && (d.returnArrivalIds || []).includes(arrivalToEdit.id);
+          return partyMatch && prodMatch && isStoreOut && (hasRem || isLinked);
+        });
+        setStoreOutLots(available);
+      }).catch(err => {
+        console.error('Error loading store-out lots for return:', err);
+        setStoreOutLots([]);
+      }).finally(() => setLoadingLots(false));
+    } else {
+      setStoreOutLots([]);
+    }
+  }, [isOpen, rateType, supplierId, product, customProduct, isCustomProduct, isEditMode, arrivalToEdit]);
 
   const loadData = async () => {
     try {
@@ -163,18 +205,108 @@ export default function ArrivalEntryModal({
     }
   };
 
-  const loadSupplierCommitments = async (sId) => {
+  const loadSupplierCommitments = async (sId, linkedId) => {
     try {
       const list = await dbAction('commitments:get', { supplierId: sId });
-      const active = (list || []).filter(c => (c.category === 'purchase' || !c.category) && c.status === 'active' && c.remainingQty > 0);
+      const targetLinkedId = linkedId !== undefined
+        ? linkedId
+        : (isEditMode && arrivalToEdit && arrivalToEdit.supplierId === sId ? arrivalToEdit.commitmentId : null);
+      const active = (list || []).filter(c => (c.category === 'purchase' || !c.category) && ((c.status === 'active' && c.remainingQty > 0) || c.id === targetLinkedId));
       setCommitments(active);
+      if (isEditMode && targetLinkedId) return; // never auto-switch on edit
       if (active.length > 0 && rateType === 'commitment') {
         setCommitmentId(active[0].id);
         setRate(active[0].rate);
+        setRateUnit(active[0].type === 'bags' ? 'per_bag' : 'per_kg_ep');
       }
     } catch (e) {
       console.error(e);
     }
+  };
+
+  const handleAutoAllocate = () => {
+    if (!numEP || numEP <= 0 || storeOutLots.length === 0) return;
+    const nextMappings = {};
+
+    const lotsWithAvail = storeOutLots.map(lot => {
+      let availEP = Number(lot.remainingEndProduct) || 0;
+      let availBags = Number(lot.remainingBags) || 0;
+      if (isEditMode && arrivalToEdit && Array.isArray(arrivalToEdit.returnAgainst)) {
+        const prev = arrivalToEdit.returnAgainst.find(r => r.dispatchId === lot.id);
+        if (prev) {
+          availEP += Number(prev.endProductWeight) || 0;
+          availBags += Number(prev.bags) || 0;
+        }
+      }
+      return { lot, availEP, availBags };
+    });
+
+    const exactMatch = lotsWithAvail.find(item => Math.abs(item.availEP - numEP) <= 1);
+    if (exactMatch) {
+      const { lot, availEP, availBags } = exactMatch;
+      const bRatio = availEP > 0 ? (availBags / availEP) : 0;
+      nextMappings[lot.id] = {
+        ep: String(numEP),
+        bags: String(Math.round(numEP * bRatio * 100) / 100)
+      };
+      setReturnMappings(nextMappings);
+      return;
+    }
+
+    const sorted = [...lotsWithAvail].sort((a, b) => (a.lot.date || '').localeCompare(b.lot.date || ''));
+    let remainingNeeded = numEP;
+    for (const item of sorted) {
+      if (remainingNeeded <= 0) break;
+      const takeEP = Math.min(item.availEP, remainingNeeded);
+      if (takeEP > 0) {
+        const bRatio = item.availEP > 0 ? (item.availBags / item.availEP) : 0;
+        nextMappings[item.lot.id] = {
+          ep: String(Math.round(takeEP * 100) / 100),
+          bags: String(Math.round(takeEP * bRatio * 100) / 100)
+        };
+        remainingNeeded -= takeEP;
+      }
+    }
+    setReturnMappings(nextMappings);
+  };
+
+  const handleQuickFillLot = (lot, availEP, availBags) => {
+    const currentMappedOther = Object.entries(returnMappings)
+      .filter(([id]) => id !== lot.id)
+      .reduce((s, [, v]) => s + (Number(v.ep) || 0), 0);
+    const needed = Math.max(0, numEP - currentMappedOther);
+    const takeEP = Math.min(availEP, needed);
+    const bRatio = availEP > 0 ? (availBags / availEP) : 0;
+    setReturnMappings(prev => ({
+      ...prev,
+      [lot.id]: {
+        ep: String(Math.round(takeEP * 100) / 100),
+        bags: String(Math.round(takeEP * bRatio * 100) / 100)
+      }
+    }));
+  };
+
+  const handleMappingEpChange = (lot, val, availEP, availBags) => {
+    const numVal = parseFloat(val);
+    const bRatio = availEP > 0 ? (availBags / availEP) : ((Number(lot.bags) || 1) / (Number(lot.endProductWeight) || 50));
+    const autoBags = !isNaN(numVal) && numVal > 0 ? String(Math.round(numVal * bRatio * 100) / 100) : '';
+    setReturnMappings(prev => ({
+      ...prev,
+      [lot.id]: {
+        ep: val,
+        bags: prev[lot.id]?.bags !== undefined && prev[lot.id]?.bags !== '' ? prev[lot.id].bags : autoBags
+      }
+    }));
+  };
+
+  const handleMappingBagsChange = (lotId, val) => {
+    setReturnMappings(prev => ({
+      ...prev,
+      [lotId]: {
+        ...(prev[lotId] || {}),
+        bags: val
+      }
+    }));
   };
 
   const handleWeightChange = (e) => {
@@ -329,7 +461,7 @@ export default function ArrivalEntryModal({
 
   // Billing
   let taxableAmount = 0;
-  if (rateType !== 'storage') {
+  if (rateType !== 'storage' && rateType !== 'storage_return') {
     if (rateUnit === 'per_bag') {
       taxableAmount = Math.round((numBags * numRate) * 100) / 100;
     } else if (isDirectBasis || rateUnit === 'per_kg_raw') {
@@ -389,13 +521,39 @@ export default function ArrivalEntryModal({
       setErrorMsg('Please enter a valid weight in kg');
       return;
     }
-    if (rateType !== 'storage' && numRate <= 0) {
+    if (rateType !== 'storage' && rateType !== 'storage_return' && numRate <= 0) {
       setErrorMsg('Please enter a rate or choose "Save as Storage"');
       return;
     }
     if (selectedProductObj && activeBasis === null) {
       setErrorMsg(`Please choose valuation basis (End Product Outturn or Direct Weight) for "${selectedProductObj.name}".`);
       return;
+    }
+
+    let finalReturnAgainst = [];
+    if (rateType === 'storage_return') {
+      for (const [dispId, vals] of Object.entries(returnMappings)) {
+        const epVal = Number(vals?.ep) || 0;
+        const bVal = Number(vals?.bags) || 0;
+        if (epVal > 0) {
+          const lot = storeOutLots.find(l => l.id === dispId);
+          finalReturnAgainst.push({
+            dispatchId: dispId,
+            dispatchNo: lot?.dispatchNo || '',
+            bags: bVal,
+            endProductWeight: epVal
+          });
+        }
+      }
+      if (finalReturnAgainst.length === 0) {
+        setErrorMsg('Please map the return against at least one store-out dispatch lot.');
+        return;
+      }
+      const mappedSum = Math.round(finalReturnAgainst.reduce((s, r) => s + r.endProductWeight, 0) * 100) / 100;
+      if (Math.abs(mappedSum - numEP) > 0.5) {
+        setErrorMsg(`Total mapped return (${mappedSum} kg EP) must match arrival EP (${numEP} kg EP) within 0.5 kg.`);
+        return;
+      }
     }
 
     const selectedSupplier = suppliers.find(s => s.id === supplierId);
@@ -423,22 +581,23 @@ export default function ArrivalEntryModal({
       returns,
       rateType,
       rateUnit,
-      rate: rateType === 'storage' ? 0 : numRate,
-      billType,
-      cgstRate: numCgst,
-      cgstAmount: calcCgst,
-      sgstRate: numSgst,
-      sgstAmount: calcSgst,
-      igstRate: numIgst,
-      igstAmount: calcIgst,
-      taxableAmount,
-      billAmount,
-      tcsRate: numTcs,
-      tcsAmount,
-      tdsRate: numTds,
-      tdsAmount,
-      netAmount,
+      rate: (rateType === 'storage' || rateType === 'storage_return') ? 0 : numRate,
+      billType: rateType === 'storage_return' ? 'cash_bill' : billType,
+      cgstRate: rateType === 'storage_return' ? 0 : numCgst,
+      cgstAmount: rateType === 'storage_return' ? 0 : calcCgst,
+      sgstRate: rateType === 'storage_return' ? 0 : numSgst,
+      sgstAmount: rateType === 'storage_return' ? 0 : calcSgst,
+      igstRate: rateType === 'storage_return' ? 0 : numIgst,
+      igstAmount: rateType === 'storage_return' ? 0 : calcIgst,
+      taxableAmount: rateType === 'storage_return' ? 0 : taxableAmount,
+      billAmount: rateType === 'storage_return' ? 0 : billAmount,
+      tcsRate: rateType === 'storage_return' ? 0 : numTcs,
+      tcsAmount: rateType === 'storage_return' ? 0 : tcsAmount,
+      tdsRate: rateType === 'storage_return' ? 0 : numTds,
+      tdsAmount: rateType === 'storage_return' ? 0 : tdsAmount,
+      netAmount: rateType === 'storage_return' ? 0 : netAmount,
       commitmentId: rateType === 'commitment' ? commitmentId : null,
+      returnAgainst: rateType === 'storage_return' ? finalReturnAgainst : [],
       remarks
     };
 
@@ -1060,9 +1219,144 @@ export default function ArrivalEntryModal({
                 />
                 📦 Save as Storage (Unfixed Rate)
               </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', cursor: 'pointer', fontWeight: 600, fontSize: '0.85rem', color: '#c2410c' }}>
+                <input
+                  type="radio"
+                  name="rateType"
+                  value="storage_return"
+                  checked={rateType === 'storage_return'}
+                  onChange={() => {
+                    setRateType('storage_return');
+                    setRate('0');
+                  }}
+                />
+                ↩️ Return against store-out (₹0)
+              </label>
             </div>
 
-            {rateType === 'storage' ? (
+            {rateType === 'storage_return' ? (
+              <div style={{ background: '#fff7ed', border: '1px solid #ffedd5', padding: '1rem', borderRadius: '8px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <div>
+                    <strong style={{ color: '#c2410c', fontSize: '0.9rem' }}>↩️ Return Against Store-Out Dispatches (₹0 Stock Movement)</strong>
+                    <div style={{ fontSize: '0.75rem', color: '#7c2d12', marginTop: '2px' }}>
+                      Select store-out dispatch lots to restore physical stock. Zero monetary billing impact.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-secondary"
+                    onClick={handleAutoAllocate}
+                    style={{ fontSize: '0.75rem', fontWeight: 600 }}
+                  >
+                    ⚡ Auto-Allocate ({numEP.toLocaleString()} kg EP)
+                  </button>
+                </div>
+
+                {loadingLots ? (
+                  <div style={{ padding: '1rem', textAlign: 'center', color: '#9a3412', fontSize: '0.85rem' }}>Loading open store-out lots...</div>
+                ) : storeOutLots.length === 0 ? (
+                  <div style={{ padding: '0.85rem', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', color: '#b91c1c', fontSize: '0.8rem' }}>
+                    No open store-out dispatches found for party <strong>{suppliers.find(s => s.id === supplierId)?.name || 'this party'}</strong> with commodity <strong>{currentProdName}</strong>.
+                  </div>
+                ) : (
+                  <div style={{ maxHeight: '240px', overflowY: 'auto', border: '1px solid #fed7aa', borderRadius: '6px', background: '#ffffff' }}>
+                    <table style={{ width: '100%', fontSize: '0.78rem', borderCollapse: 'collapse' }}>
+                      <thead>
+                        <tr style={{ background: '#ffedd5', color: '#9a3412', textAlign: 'left', borderBottom: '1px solid #fed7aa' }}>
+                          <th style={{ padding: '6px 8px' }}>Lot #</th>
+                          <th style={{ padding: '6px 8px' }}>Date</th>
+                          <th style={{ padding: '6px 8px' }}>Vehicle</th>
+                          <th style={{ padding: '6px 8px', textAlign: 'right' }}>Avail. Bags</th>
+                          <th style={{ padding: '6px 8px', textAlign: 'right' }}>Avail. EP (kg)</th>
+                          <th style={{ padding: '6px 8px', width: '120px' }}>Return EP (kg) *</th>
+                          <th style={{ padding: '6px 8px', width: '90px' }}>Return Bags</th>
+                          <th style={{ padding: '6px 8px', textAlign: 'center' }}>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {storeOutLots.map(lot => {
+                          let availEP = Number(lot.remainingEndProduct) || 0;
+                          let availBags = Number(lot.remainingBags) || 0;
+                          if (isEditMode && arrivalToEdit && Array.isArray(arrivalToEdit.returnAgainst)) {
+                            const prev = arrivalToEdit.returnAgainst.find(r => r.dispatchId === lot.id);
+                            if (prev) {
+                              availEP += Number(prev.endProductWeight) || 0;
+                              availBags += Number(prev.bags) || 0;
+                            }
+                          }
+                          const mapping = returnMappings[lot.id] || { ep: '', bags: '' };
+                          const currentMappedEP = Number(mapping.ep) || 0;
+                          const isOver = currentMappedEP > availEP + 0.01;
+
+                          return (
+                            <tr key={lot.id} style={{ borderBottom: '1px solid #f1f5f9', background: currentMappedEP > 0 ? '#fffbeb' : 'transparent' }}>
+                              <td style={{ padding: '6px 8px', fontWeight: 600 }}>{lot.dispatchNo}</td>
+                              <td style={{ padding: '6px 8px' }}>{lot.date}</td>
+                              <td style={{ padding: '6px 8px' }}>{lot.vehicleNo || '-'}</td>
+                              <td style={{ padding: '6px 8px', textAlign: 'right' }}>{availBags}</td>
+                              <td style={{ padding: '6px 8px', textAlign: 'right', fontWeight: 600 }}>{availEP.toLocaleString()}</td>
+                              <td style={{ padding: '4px 8px' }}>
+                                <input
+                                  type="number"
+                                  step="any"
+                                  className="form-control"
+                                  style={{ padding: '2px 6px', fontSize: '0.78rem', height: '26px', borderColor: isOver ? '#ef4444' : undefined }}
+                                  placeholder="0"
+                                  value={mapping.ep}
+                                  onChange={e => handleMappingEpChange(lot, e.target.value, availEP, availBags)}
+                                />
+                              </td>
+                              <td style={{ padding: '4px 8px' }}>
+                                <input
+                                  type="number"
+                                  step="any"
+                                  className="form-control"
+                                  style={{ padding: '2px 6px', fontSize: '0.78rem', height: '26px' }}
+                                  placeholder="0"
+                                  value={mapping.bags}
+                                  onChange={e => handleMappingBagsChange(lot.id, e.target.value)}
+                                />
+                              </td>
+                              <td style={{ padding: '4px 8px', textAlign: 'center' }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-secondary"
+                                  style={{ padding: '2px 6px', fontSize: '0.7rem' }}
+                                  onClick={() => handleQuickFillLot(lot, availEP, availBags)}
+                                >
+                                  Fill
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.75rem', fontSize: '0.8rem', paddingTop: '0.5rem', borderTop: '1px dashed #fed7aa' }}>
+                  <div>
+                    Required EP: <strong>{numEP.toLocaleString()} kg</strong> | Bags: <strong>{numBags}</strong>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
+                    <span>
+                      Total Mapped EP: <strong>{Object.values(returnMappings).reduce((s, m) => s + (Number(m.ep) || 0), 0).toLocaleString()} kg</strong>
+                    </span>
+                    {(() => {
+                      const totMapped = Object.values(returnMappings).reduce((s, m) => s + (Number(m.ep) || 0), 0);
+                      const diff = Math.round((totMapped - numEP) * 100) / 100;
+                      if (Math.abs(diff) <= 0.5) {
+                        return <span style={{ color: '#166534', background: '#dcfce7', padding: '2px 8px', borderRadius: '4px', fontWeight: 700 }}>✓ Matched</span>;
+                      }
+                      return <span style={{ color: '#b91c1c', background: '#fee2e2', padding: '2px 8px', borderRadius: '4px', fontWeight: 700 }}>⚠️ {diff > 0 ? `+${diff}` : diff} kg mismatch</span>;
+                    })()}
+                  </div>
+                </div>
+              </div>
+            ) : rateType === 'storage' ? (
               <div style={{ background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', padding: '0.75rem', borderRadius: '6px', fontSize: '0.82rem' }}>
                 <strong>Storage Coffee Note:</strong> Added as storage without immediate billing. Settle rate later via Storage Settlement.
               </div>
@@ -1076,11 +1370,18 @@ export default function ArrivalEntryModal({
                       value={commitmentId}
                       onChange={e => handleCommitmentSelect(e.target.value)}
                     >
-                      {commitments.map(c => (
-                        <option key={c.id} value={c.id}>
-                          {c.commitmentNo} - {c.product} ({c.remainingQty} {c.type} @ ₹{c.rate})
-                        </option>
-                      ))}
+                      <option value="">-- Select Purchase Commitment --</option>
+                      {commitments.map(c => {
+                        const ownQty = isEditMode && arrivalToEdit && c.id === arrivalToEdit.commitmentId
+                          ? (c.type === 'bags' ? Number(arrivalToEdit.bags) : (c.type === 'weight' ? Number(arrivalToEdit.weight) : Number(arrivalToEdit.endProductWeight))) || 0
+                          : 0;
+                        const shownRem = Math.round(((Number(c.remainingQty) || 0) + ownQty) * 100) / 100;
+                        return (
+                          <option key={c.id} value={c.id}>
+                            {c.commitmentNo} - {c.product} ({shownRem} {c.type === 'bags' ? 'Bags' : 'kg'} remaining @ ₹{c.rate}){c.status !== 'active' ? ' [linked, completed]' : ''}
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                 )}
